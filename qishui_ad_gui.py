@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-汽水音乐 · 自动看广告 GUI 版
+qishui-auto · 自动看广告（GUI）
 实时手机截图预览 + OCR 识别信息 + 自动点击 + 运行日志
 """
 
@@ -23,7 +23,7 @@ from typing import Optional
 
 import cv2
 import numpy as np
-from PIL import Image, ImageTk
+from PIL import Image, ImageDraw, ImageTk
 
 from live_screen import LiveScreen, app_dir, find_scrcpy
 
@@ -506,6 +506,34 @@ def parse_countdown_seconds(boxes: list[OcrBox]) -> Optional[int]:
     return best
 
 
+def _cn_int(s: str) -> Optional[int]:
+    """阿拉伯数字或简单中文数字 → int。"""
+    if s.isdigit():
+        return int(s)
+    digits = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+              "六": 6, "七": 7, "八": 8, "九": 9}
+    if s == "十":
+        return 10
+    if "十" in s:
+        a, _, b = s.partition("十")
+        tens = digits.get(a, 1) if a else 1
+        ones = digits.get(b, 0) if b else 0
+        return tens * 10 + ones
+    return digits.get(s)
+
+
+def parse_reward_day(boxes: list[OcrBox]) -> Optional[int]:
+    """从「第3日无损音质 / 再看1个视频得第3日…」解析奖励进度天数。"""
+    for b in boxes:
+        t = normalize(b.text)
+        m = re.search(r"第\s*([0-9]{1,3}|[一二三四五六七八九十]{1,3})\s*[日天]", t)
+        if m:
+            v = _cn_int(m.group(1))
+            if v is not None and 1 <= v <= 60:
+                return v
+    return None
+
+
 def has_continue_watch(boxes: list[OcrBox], sw: int, sh: int) -> bool:
     """「继续观看」大按钮出现 = 广告被奖励弹窗暂停，倒计时不会走。"""
     for b in boxes:
@@ -596,13 +624,269 @@ except Exception as e:  # pragma: no cover
     sys.exit(1)
 
 
+UI_FONT = "Microsoft YaHei UI"
+
+
+def _round_rect(canvas, x1, y1, x2, y2, r, **kw):
+    """在 Canvas 上画圆角矩形（平滑多边形）。"""
+    r = max(0, min(r, (x2 - x1) / 2, (y2 - y1) / 2))
+    pts = [
+        x1 + r, y1, x2 - r, y1, x2, y1, x2, y1 + r,
+        x2, y2 - r, x2, y2, x2 - r, y2, x1 + r, y2,
+        x1, y2, x1, y2 - r, x1, y1 + r, x1, y1,
+    ]
+    return canvas.create_polygon(pts, smooth=True, splinesteps=24, **kw)
+
+
+class RoundedCard(tk.Canvas):
+    """白色大圆角卡片，内容放进 .body。"""
+
+    def __init__(self, master, *, radius=18, fill="#ffffff",
+                 outline="#ececf0", shadow="#e6e6eb", parent_bg="#f5f5f7",
+                 padding=16, expand=False):
+        super().__init__(master, bg=parent_bg, highlightthickness=0, bd=0)
+        self.radius = radius
+        self.fill = fill
+        self.outline = outline
+        self.shadow = shadow
+        self.padding = padding
+        self.expand = expand
+        self.body = tk.Frame(self, bg=fill)
+        self._win = self.create_window(padding, padding, anchor="nw", window=self.body)
+        self.bind("<Configure>", self._on_resize)
+        if not expand:
+            self.body.bind("<Configure>", self._on_body)
+        self._want_h = 0
+
+    def _on_body(self, e):
+        h = e.height + self.padding * 2
+        if abs(self._want_h - h) >= 1:
+            self._want_h = h
+            self.configure(height=h)
+
+    def _on_resize(self, e):
+        w, h = max(e.width, 1), max(e.height, 1)
+        self.delete("cardbg")
+        _round_rect(self, 3, 5, w - 4, h - 1, self.radius,
+                    fill=self.shadow, outline="", tags="cardbg")
+        _round_rect(self, 1, 1, w - 4, h - 4, self.radius,
+                    fill=self.fill, outline=self.outline, tags="cardbg")
+        self.tag_lower("cardbg")
+        self.coords(self._win, self.padding, self.padding)
+        self.itemconfigure(self._win, width=max(1, w - self.padding * 2 - 4))
+        if self.expand:
+            self.itemconfigure(self._win, height=max(1, h - self.padding * 2 - 4))
+
+
+class PillButton(tk.Canvas):
+    """圆角胶囊按钮，支持 .configure(state="normal"/"disabled")。"""
+
+    STYLES = {
+        "primary": ("#0071e3", "#0062c4", "#cfe2f7", "#ffffff", "#ffffff"),
+        "danger": ("#ff3b30", "#e0342b", "#f6cfcc", "#ffffff", "#ffffff"),
+        "ghost": ("#f2f2f7", "#e8e8ed", "#f7f7f9", "#1d1d1f", "#b6b6bb"),
+    }
+
+    def __init__(self, master, text, command=None, kind="primary",
+                 parent_bg="#ffffff", height=34, font_size=9):
+        super().__init__(master, bg=parent_bg, highlightthickness=0, bd=0,
+                         height=height)
+        self._text = text
+        self._command = command
+        self._kind = kind
+        self._font = (UI_FONT, font_size, "bold" if kind != "ghost" else "normal")
+        self._state = "normal"
+        self._hover = False
+        import tkinter.font as tkfont
+        self._width = tkfont.Font(font=self._font).measure(text) + 36
+        self.configure(width=self._width)
+        self.bind("<Configure>", lambda e: self._draw())
+        self.bind("<Button-1>", self._on_click)
+        self.bind("<Enter>", self._on_enter)
+        self.bind("<Leave>", self._on_leave)
+
+    def configure(self, cnf=None, **kw):
+        if not hasattr(self, "_state"):
+            return super().configure(cnf, **kw) if cnf is not None else super().configure(**kw)
+        state = kw.pop("state", None)
+        if state is not None:
+            self._state = state
+            self._draw()
+        if cnf is not None or kw:
+            return super().configure(cnf, **kw) if cnf is not None else super().configure(**kw)
+
+    def _on_click(self, _e):
+        if self._state != "disabled" and self._command:
+            self._command()
+
+    def _on_enter(self, _e):
+        self._hover = True
+        self._draw()
+
+    def _on_leave(self, _e):
+        self._hover = False
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w = max(self.winfo_width(), self._width)
+        h = max(self.winfo_height(), int(self["height"]))
+        base, hover, disabled, fg, fg_dis = self.STYLES[self._kind]
+        if self._state == "disabled":
+            fill, color = disabled, fg_dis
+        else:
+            fill, color = (hover if self._hover else base), fg
+        _round_rect(self, 0, 0, w - 1, h - 1, h / 2, fill=fill, outline=fill)
+        self.create_text(w / 2, h / 2, text=self._text, fill=color,
+                         font=self._font)
+
+
+class StatusPill(tk.Canvas):
+    """苹果风状态胶囊：彩色圆点 + 文案。"""
+
+    def __init__(self, master, parent_bg="#f5f5f7", height=26):
+        super().__init__(master, bg=parent_bg, highlightthickness=0, bd=0,
+                         height=height)
+        self._text = ""
+        self._bg = "#f2f2f7"
+        self._fg = "#6e6e73"
+        self._dot = "#c7c7cc"
+        self._font = (UI_FONT, 9, "bold")
+        self.bind("<Configure>", lambda e: self._draw())
+
+    def set(self, text, bg, fg, dot):
+        import tkinter.font as tkfont
+        self._text = text
+        self._bg, self._fg, self._dot = bg, fg, dot
+        w = tkfont.Font(font=self._font).measure(text) + 44
+        self.configure(width=w)
+        self._draw()
+
+    def _draw(self):
+        self.delete("all")
+        w = max(self.winfo_width(), 48)
+        h = max(self.winfo_height(), 26)
+        _round_rect(self, 0, 0, w - 1, h - 1, h / 2,
+                    fill=self._bg, outline=self._bg)
+        self.create_oval(12, h / 2 - 3.5, 19, h / 2 + 3.5,
+                         fill=self._dot, outline="")
+        self.create_text(27, h / 2, text=self._text, fill=self._fg,
+                         font=self._font, anchor="w")
+
+
+class ToggleSwitch(tk.Canvas):
+    """苹果风开关：胶囊轨道 + 圆形滑块。"""
+
+    def __init__(self, master, variable, text, parent_bg="#ffffff"):
+        import tkinter.font as tkfont
+        self._var = variable
+        self._text = text
+        self._font = (UI_FONT, 9)
+        self._tw, self._th = 42, 23
+        w = self._tw + 10 + tkfont.Font(font=self._font).measure(text) + 4
+        super().__init__(master, width=w, height=30, bg=parent_bg,
+                         highlightthickness=0, bd=0, cursor="hand2")
+        self.bind("<Button-1>", self._toggle)
+        self.bind("<Configure>", lambda e: self._draw())
+        self._var.trace_add("write", lambda *a: self._draw())
+
+    def _toggle(self, _e):
+        self._var.set(not bool(self._var.get()))
+
+    def _draw(self):
+        self.delete("all")
+        on = bool(self._var.get())
+        track = "#34c759" if on else "#e3e3e8"
+        knob = "#ffffff"
+        h = 30
+        y0 = (h - self._th) / 2
+        _round_rect(self, 0, y0, self._tw, y0 + self._th, self._th / 2,
+                    fill=track, outline=track)
+        r = self._th / 2 - 3
+        cx = (self._tw - self._th / 2 - 1) if on else (self._th / 2 + 1)
+        self.create_oval(cx - r, y0 + self._th / 2 - r,
+                         cx + r, y0 + self._th / 2 + r,
+                         fill=knob, outline="#d9d9de")
+        self.create_text(self._tw + 10, h / 2, text=self._text,
+                         fill="#1d1d1f", font=self._font, anchor="w")
+
+
+class PhoneView(tk.Canvas):
+    """竖屏手机预览：深色机身 + 圆角屏幕，画面放进 .screen。"""
+
+    def __init__(self, master, parent_bg="#ffffff", ratio=1224 / 2700):
+        super().__init__(master, bg=parent_bg, highlightthickness=0, bd=0)
+        self.ratio = ratio
+        self.screen = tk.Label(self, bg="#000000", fg="#8e8e93",
+                               text="📱\n\n尚未连接手机\n启动后自动刷新",
+                               font=(UI_FONT, 11), anchor="center")
+        self._win = self.create_window(0, 0, anchor="nw", window=self.screen)
+        self._screen_wh = (0, 0)
+        self.bind("<Configure>", self._layout)
+
+    def set_ratio(self, ratio: float):
+        if ratio > 0 and abs(ratio - self.ratio) > 0.01:
+            self.ratio = ratio
+            self._layout()
+
+    def screen_size(self):
+        return self._screen_wh
+
+    def _layout(self, event=None):
+        w = event.width if event else self.winfo_width()
+        h = event.height if event else self.winfo_height()
+        w, h = max(w, 2), max(h, 2)
+        pad = 12
+        avail_w, avail_h = max(1, w - pad * 2), max(1, h - pad * 2)
+        sw = min(avail_w, avail_h * self.ratio)
+        sh = sw / self.ratio
+        if sh > avail_h:
+            sh = avail_h
+            sw = sh * self.ratio
+        x0, y0 = (w - sw) / 2, (h - sh) / 2
+        self.delete("bezel")
+        _round_rect(self, x0 + 1, y0 + 5, x0 + sw + 1, y0 + sh + 5, 26,
+                    fill="#e8e8ed", outline="", tags="bezel")
+        _round_rect(self, x0, y0, x0 + sw, y0 + sh, 26,
+                    fill="#1d1d1f", outline="#1d1d1f", tags="bezel")
+        inset = max(8, int(sw * 0.028))
+        sx0, sy0 = x0 + inset, y0 + inset
+        sx1, sy1 = x0 + sw - inset, y0 + sh - inset
+        _round_rect(self, sx0, sy0, sx1, sy1, 18,
+                    fill="#000000", outline="#000000", tags="bezel")
+        self.tag_lower("bezel")
+        self.coords(self._win, sx0, sy0)
+        self.itemconfigure(self._win, width=max(1, int(sx1 - sx0)),
+                           height=max(1, int(sy1 - sy0)))
+        self._screen_wh = (int(sx1 - sx0), int(sy1 - sy0))
+
+
 class App(tk.Tk):
+    # ---------- UI ----------
+    BG = "#f5f5f7"
+    HEADER_BG = "#ffffff"
+    CARD = "#ffffff"
+    BORDER = "#e5e5ea"
+    TEXT = "#1d1d1f"
+    MUTED = "#86868b"
+    BLUE = "#0071e3"
+    GREEN = "#34c759"
+    RED = "#ff3b30"
+    AMBER = "#ff9f0a"
+    PREVIEW_BG = "#f2f2f7"
+    UI_FONT = "Microsoft YaHei UI"
+
     def __init__(self):
         super().__init__()
-        self.title("汽水音乐 · 自动看广告 GUI")
-        self.geometry("1180x760")
-        self.minsize(980, 640)
-        self.configure(bg="#1e1f26")
+        self.title("qishui-auto · 自动看广告（GUI）")
+        self.geometry("1240x900")
+        self.minsize(1120, 800)
+        self.configure(bg=self.BG)
+        try:
+            self._icon_img = self._logo(64)
+            self.iconphoto(True, self._icon_img)
+        except Exception:
+            pass
 
         self.msg_q: queue.Queue = queue.Queue()
         self.stop_event = threading.Event()
@@ -626,99 +910,252 @@ class App(tk.Tk):
         self.after(400, self._refresh_device_info)
         self.after(8000, self._schedule_device_info)
 
-    # ---------- UI ----------
+    @staticmethod
+    def _logo(size: int = 44):
+        """圆角蓝色应用图标：白色播放三角。"""
+        n = size * 4
+        im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
+        d = ImageDraw.Draw(im)
+        d.rounded_rectangle((0, 0, n - 1, n - 1), radius=int(n * 0.24),
+                            fill="#0071e3")
+        m = n * 0.30
+        d.polygon([(n * 0.40, m), (n * 0.72, n * 0.5), (n * 0.40, n - m)],
+                  fill="#ffffff")
+        return ImageTk.PhotoImage(im.resize((size, size), Image.LANCZOS))
+
+
     def _build_style(self):
         style = ttk.Style(self)
         try:
             style.theme_use("clam")
         except Exception:
             pass
-        style.configure("TFrame", background="#1e1f26")
-        style.configure("TLabelframe", background="#1e1f26", foreground="#e8e8ef")
-        style.configure("TLabelframe.Label", background="#1e1f26", foreground="#a8b1ff")
-        style.configure("TLabel", background="#1e1f26", foreground="#e8e8ef")
-        style.configure("Header.TLabel", background="#1e1f26", foreground="#ffffff", font=("Segoe UI", 14, "bold"))
-        style.configure("Status.TLabel", background="#1e1f26", foreground="#9aa3b2", font=("Consolas", 10))
-        style.configure("Accent.TButton", font=("Segoe UI", 10, "bold"))
-        style.configure("Treeview", background="#2a2c36", fieldbackground="#2a2c36",
-                        foreground="#e8e8ef", rowheight=24)
-        style.configure("Treeview.Heading", background="#3a3d4a", foreground="#ffffff")
+        f = self.UI_FONT
+        style.configure(".", font=(f, 10))
+        style.configure("TFrame", background=self.BG)
+        style.configure("TLabel", background=self.BG, foreground=self.TEXT)
+
+        style.configure("Treeview", background="#ffffff",
+                        fieldbackground="#ffffff", foreground=self.TEXT,
+                        rowheight=32, borderwidth=0, font=(f, 9))
+        style.layout("Treeview", [("Treeview.treearea", {"sticky": "nswe"})])
+        style.map("Treeview", background=[("selected", "#e5f0ff")],
+                  foreground=[("selected", self.TEXT)])
+        style.configure("Treeview.Heading", background="#f5f5f7",
+                        foreground=self.MUTED, relief="flat",
+                        font=(f, 9, "bold"), padding=(6, 8))
+        style.map("Treeview.Heading", background=[("active", "#ececf0")])
+
+        style.configure("Vertical.TScrollbar", background="#d1d1d6",
+                        troughcolor="#ffffff", bordercolor="#ffffff",
+                        arrowcolor="#8e8e93", borderwidth=0, width=8)
+        style.map("Vertical.TScrollbar", background=[("active", "#b9b9c0")])
+
+    def _card(self, parent, title, emoji, accent=None, expand=False):
+        """白色圆角卡片：标题行 + 分隔线 + 内容区。"""
+        card = RoundedCard(parent, parent_bg=self.BG, expand=expand)
+        head = tk.Frame(card.body, bg=self.CARD)
+        head.pack(fill="x")
+        tk.Label(head, text=f"{emoji}  {title}", bg=self.CARD, fg=self.TEXT,
+                 font=(self.UI_FONT, 10, "bold")).pack(side="left")
+        if accent:
+            dot = tk.Canvas(head, width=12, height=12, bg=self.CARD,
+                            highlightthickness=0, bd=0)
+            dot.create_oval(2, 2, 10, 10, fill=accent, outline="")
+            dot.pack(side="right", pady=2)
+        tk.Frame(card.body, bg="#f0f0f5", height=1).pack(fill="x", pady=(10, 9))
+        body = tk.Frame(card.body, bg=self.CARD)
+        body.pack(fill="both", expand=True)
+        return card, body
 
     def _build_ui(self):
         # 顶栏
-        top = ttk.Frame(self, padding=(12, 10))
+        top = tk.Frame(self, bg=self.HEADER_BG, height=84)
         top.pack(fill="x")
-        ttk.Label(top, text="汽水音乐 · 自动看广告", style="Header.TLabel").pack(side="left")
-        self.status_var = tk.StringVar(value="就绪")
-        ttk.Label(top, textvariable=self.status_var, style="Status.TLabel").pack(side="left", padx=16)
+        top.pack_propagate(False)
 
-        btns = ttk.Frame(top)
-        btns.pack(side="right")
-        self.btn_start = ttk.Button(btns, text="▶ 启动", style="Accent.TButton", command=self.start_bot)
+        brand = tk.Frame(top, bg=self.HEADER_BG)
+        brand.pack(side="left", padx=(22, 0))
+        self._brand_img = self._logo(46)
+        tk.Label(brand, image=self._brand_img, bg=self.HEADER_BG).pack(
+            side="left", padx=(0, 13), pady=19)
+
+        titles = tk.Frame(brand, bg=self.HEADER_BG)
+        titles.pack(side="left")
+        tk.Label(titles, text="qishui-auto · 自动看广告（GUI）", bg=self.HEADER_BG,
+                 fg=self.TEXT, font=(self.UI_FONT, 17, "bold")).pack(anchor="w")
+        tk.Label(titles, text="USB 直连 · OCR 识别 · 自动领取时长",
+                 bg=self.HEADER_BG, fg=self.MUTED,
+                 font=(self.UI_FONT, 9)).pack(anchor="w", pady=(3, 0))
+
+        btns = tk.Frame(top, bg=self.HEADER_BG)
+        btns.pack(side="right", padx=20)
+        self.btn_start = PillButton(btns, "启动", self.start_bot, "primary",
+                                    parent_bg=self.HEADER_BG)
         self.btn_start.pack(side="left", padx=4)
-        self.btn_stop = ttk.Button(btns, text="⏹ 停止", command=self.stop_bot, state="disabled")
+        self.btn_stop = PillButton(btns, "停止", self.stop_bot, "danger",
+                                   parent_bg=self.HEADER_BG)
         self.btn_stop.pack(side="left", padx=4)
+        self.btn_stop.configure(state="disabled")
         self.screen_off_var = tk.BooleanVar(value=False)
-        ttk.Checkbutton(btns, text="熄屏运行", variable=self.screen_off_var).pack(side="left", padx=6)
-        ttk.Button(btns, text="刷新设备", command=self._refresh_device).pack(side="left", padx=4)
-        ttk.Button(btns, text="保存截图", command=self._save_shot).pack(side="left", padx=4)
-        ttk.Button(btns, text="清空日志", command=self._clear_log).pack(side="left", padx=4)
+        ToggleSwitch(btns, self.screen_off_var, "熄屏运行",
+                     parent_bg=self.HEADER_BG).pack(side="left", padx=10)
+        PillButton(btns, "刷新设备", self._refresh_device, "ghost",
+                   parent_bg=self.HEADER_BG).pack(side="left", padx=4)
+        PillButton(btns, "保存截图", self._save_shot, "ghost",
+                   parent_bg=self.HEADER_BG).pack(side="left", padx=4)
+        PillButton(btns, "清空日志", self._clear_log, "ghost",
+                   parent_bg=self.HEADER_BG).pack(side="left", padx=4)
+
+        tk.Frame(self, bg=self.BORDER, height=1).pack(fill="x")
+
+        # 底部状态栏（先于主体 pack，保证贴底）
+        footer = tk.Frame(self, bg=self.BG, height=46)
+        footer.pack(side="bottom", fill="x")
+        footer.pack_propagate(False)
+        tk.Frame(self, bg=self.BORDER, height=1).pack(side="bottom", fill="x")
+
+        self.status_var = tk.StringVar(value="就绪")
+        stat_left = tk.Frame(footer, bg=self.BG)
+        stat_left.pack(side="left", padx=22, pady=9)
+        self.status_pill = StatusPill(stat_left, parent_bg=self.BG)
+        self.status_pill.pack(side="left")
+        self.status_pill.set("就绪", "#f2f2f7", "#6e6e73", "#c7c7cc")
+        self.status_var.trace_add("write", self._on_status_change)
+        tk.Label(footer, text="USB 直连模式 · 连接手机后点「启动」",
+                 bg=self.BG, fg="#a1a1a6",
+                 font=(self.UI_FONT, 8)).pack(side="right", padx=22)
 
         # 主体
-        main = ttk.Frame(self, padding=(12, 0, 12, 8))
-        main.pack(fill="both", expand=True)
+        main = tk.Frame(self, bg=self.BG)
+        main.pack(fill="both", expand=True, padx=18, pady=(16, 8))
 
-        # 左：截图预览
-        left = ttk.LabelFrame(main, text="手机实时影像（H264 流）", padding=8)
-        left.pack(side="left", fill="both", expand=True, padx=(0, 8))
-        self.preview = tk.Label(left, bg="#12131a", text="尚未截图\n启动后自动刷新",
-                                fg="#6b7280", font=("Segoe UI", 12), anchor="center")
-        self.preview.pack(fill="both", expand=True)
+        # 左：竖屏手机预览
+        left_col = tk.Frame(main, bg=self.BG, width=372)
+        left_col.pack(side="left", fill="y")
+        left_col.pack_propagate(False)
+
+        left, left_body = self._card(left_col, "手机实时影像", "📱",
+                                     accent=self.GREEN, expand=True)
+        left.pack(fill="both", expand=True)
+        self.phone = PhoneView(left_body, parent_bg=self.CARD)
+        self.phone.pack(fill="both", expand=True)
+        self.preview = self.phone.screen
         self.preview_info = tk.StringVar(value="分辨率: -   缩放: -")
-        ttk.Label(left, textvariable=self.preview_info, style="Status.TLabel").pack(fill="x", pady=(6, 0))
+        tk.Label(left_body, textvariable=self.preview_info, bg=self.CARD,
+                 fg=self.MUTED, font=("Consolas", 9),
+                 anchor="w").pack(fill="x", pady=(10, 0))
 
-        # 右：识别信息
-        right = ttk.Frame(main)
-        right.pack(side="right", fill="both", expand=False)
-        right.configure(width=430)
+        # 右：仪表盘
+        right = tk.Frame(main, bg=self.BG)
+        right.pack(side="right", fill="both", expand=True)
 
-        # 手机信息
-        devf = ttk.LabelFrame(right, text="手机信息", padding=8)
-        devf.pack(fill="x", pady=(0, 8))
+        # 底部整条日志（先 pack 到底部，避免被上方扩展卡片挤掉）
+        logf, log_body = self._card(right, "运行日志", "📝", accent=self.MUTED)
+        logf.pack(side="bottom", fill="x")
+        self.log_text = tk.Text(log_body, height=7, bg="#fbfbfd", fg="#3a3a3c",
+                                insertbackground="#3a3a3c", font=("Consolas", 9),
+                                relief="flat", wrap="word", padx=10, pady=8,
+                                spacing1=2, spacing3=2, borderwidth=0,
+                                highlightthickness=0, selectbackground="#cfe3ff")
+        log_scroll = ttk.Scrollbar(log_body, orient="vertical", command=self.log_text.yview)
+        self.log_text.configure(yscrollcommand=log_scroll.set)
+        self.log_text.pack(side="left", fill="both", expand=True)
+        log_scroll.pack(side="right", fill="y")
+        self.log_text.configure(state="disabled")
+
+        top_area = tk.Frame(right, bg=self.BG)
+        top_area.pack(fill="both", expand=True, pady=(0, 12))
+
+        # 中间窄列：手机信息 / 运行统计 / 奖励进度
+        mid = tk.Frame(top_area, bg=self.BG, width=340)
+        mid.pack(side="left", fill="y")
+        mid.pack_propagate(False)
+
+        devf, dev_body = self._card(mid, "手机信息", "📊", accent=self.BLUE)
+        devf.pack(fill="x", pady=(0, 12))
         self.device_var = tk.StringVar(value="设备信息获取中…")
-        ttk.Label(devf, textvariable=self.device_var, wraplength=400, justify="left").pack(fill="x")
+        tk.Label(dev_body, textvariable=self.device_var, bg=self.CARD,
+                 fg="#3a3a3c", font=(self.UI_FONT, 9), wraplength=300,
+                 justify="left", anchor="w").pack(fill="x")
 
-        # 统计
-        statf = ttk.LabelFrame(right, text="运行统计", padding=8)
-        statf.pack(fill="x", pady=(0, 8))
+        statf, stat_body = self._card(mid, "运行统计", "📈", accent=self.AMBER)
+        statf.pack(fill="x", pady=(0, 12))
         self.stat_var = tk.StringVar(value="点击 0 次 · 轮次 0 · 用时 0s · ADB: 未检测")
-        ttk.Label(statf, textvariable=self.stat_var, wraplength=400).pack(fill="x")
+        tk.Label(stat_body, textvariable=self.stat_var, bg=self.CARD,
+                 fg=self.BLUE, font=("Consolas", 10, "bold"),
+                 wraplength=300, justify="left", anchor="w").pack(fill="x")
 
-        # OCR 表格
-        ocrf = ttk.LabelFrame(right, text="重点识别（领取/继续观看/成功等）", padding=8)
-        ocrf.pack(fill="both", expand=True, pady=(0, 8))
+        dayf, day_body = self._card(mid, "奖励进度", "🎁",
+                                    accent="#ff2d55", expand=True)
+        dayf.pack(fill="both", expand=True)
+        self.day_var = tk.StringVar(value="未识别")
+        day_inner = tk.Frame(day_body, bg=self.CARD)
+        day_inner.pack(fill="both", expand=True)
+        tk.Label(day_inner, textvariable=self.day_var, bg=self.CARD,
+                 fg="#ff2d55", font=(self.UI_FONT, 26, "bold"),
+                 anchor="center").pack(fill="x", expand=True)
+        tk.Label(day_inner, text="根据广告页「第 N 日」自动识别",
+                 bg=self.CARD, fg=self.MUTED,
+                 font=(self.UI_FONT, 8)).pack(pady=(0, 10))
+
+        # 右侧大卡：重点识别
+        ocrf, ocr_body = self._card(top_area, "重点识别", "🔍",
+                                    accent="#af52de", expand=True)
+        ocrf.pack(side="left", fill="both", expand=True, padx=(12, 0))
         cols = ("time", "text", "score", "pos", "hit")
-        self.tree = ttk.Treeview(ocrf, columns=cols, show="headings", height=12)
+        self.tree = ttk.Treeview(ocr_body, columns=cols, show="headings", height=10)
         self.tree.heading("time", text="时间")
         self.tree.heading("text", text="识别文本")
         self.tree.heading("score", text="置信度")
         self.tree.heading("pos", text="坐标")
         self.tree.heading("hit", text="命中")
-        self.tree.column("time", width=56, anchor="center")
-        self.tree.column("text", width=120, anchor="w")
-        self.tree.column("score", width=56, anchor="center")
-        self.tree.column("pos", width=92, anchor="center")
-        self.tree.column("hit", width=56, anchor="center")
-        self.tree.pack(fill="both", expand=True)
+        self.tree.column("time", width=90, minwidth=72, anchor="center", stretch=False)
+        self.tree.column("text", width=300, minwidth=160, anchor="w", stretch=False)
+        self.tree.column("score", width=80, minwidth=62, anchor="center", stretch=False)
+        self.tree.column("pos", width=130, minwidth=100, anchor="center", stretch=False)
+        self.tree.column("hit", width=90, minwidth=72, anchor="center", stretch=False)
+        self.tree.tag_configure("odd", background="#fafafc")
+        self.tree.tag_configure("even", background="#ffffff")
+        self.tree.tag_configure("hit", background="#eefbf3", foreground="#166534")
+        ocr_scroll = ttk.Scrollbar(ocr_body, orient="vertical", command=self.tree.yview)
+        self.tree.configure(yscrollcommand=ocr_scroll.set)
+        self.tree.pack(side="left", fill="both", expand=True)
+        ocr_scroll.pack(side="right", fill="y")
 
-        # 日志
-        logf = ttk.LabelFrame(right, text="运行日志", padding=8)
-        logf.pack(fill="both", expand=False)
-        self.log_text = tk.Text(logf, height=10, bg="#15161c", fg="#c9d1d9",
-                                insertbackground="#c9d1d9", font=("Consolas", 9),
-                                relief="flat", wrap="word")
-        self.log_text.pack(fill="both", expand=True)
-        self.log_text.configure(state="disabled")
+        # 重点识别列宽自适应
+        self.tree.bind("<Configure>", self._fit_tree_columns)
+
+    def _fit_tree_columns(self, event):
+        """按比例分配列宽；空间不足时压缩次要列，保证「命中」完整显示。"""
+        w = max(240, int(event.width) - 4)
+        time_w = max(64, int(w * 0.13))
+        score_w = max(54, int(w * 0.115))
+        pos_w = max(84, int(w * 0.19))
+        hit_w = max(72, int(w * 0.14))
+        text_w = w - time_w - score_w - pos_w - hit_w
+        if text_w < 120:
+            time_w = max(50, int(w * 0.11))
+            score_w = max(46, int(w * 0.10))
+            pos_w = max(70, int(w * 0.17))
+            hit_w = max(60, int(w * 0.13))
+            text_w = max(80, w - time_w - score_w - pos_w - hit_w)
+        self.tree.column("time", width=time_w)
+        self.tree.column("text", width=text_w)
+        self.tree.column("score", width=score_w)
+        self.tree.column("pos", width=pos_w)
+        self.tree.column("hit", width=hit_w)
+
+    def _on_status_change(self, *_):
+        s = self.status_var.get()
+        if "运行中" in s:
+            self.status_pill.set(s, "#e8f8ee", "#1a7f37", "#34c759")
+        elif "停止" in s or "未连接" in s or "失败" in s:
+            self.status_pill.set(s, "#fdeceb", "#d70015", "#ff3b30")
+        elif "检测" in s or "正在" in s:
+            self.status_pill.set(s, "#fff4e5", "#b25000", "#ff9f0a")
+        else:
+            self.status_pill.set(s, "#f2f2f7", "#6e6e73", "#c7c7cc")
 
     # ---------- helpers ----------
     def log(self, msg: str, level: str = "info"):
@@ -737,13 +1174,13 @@ class App(tk.Tk):
         self.log_text.configure(state="disabled")
         if level == "click":
             self.log_text.tag_add("click", "end-2l", "end-1l")
-            self.log_text.tag_configure("click", foreground="#4ade80")
+            self.log_text.tag_configure("click", foreground="#248a3d")
         elif level == "warn":
             self.log_text.tag_add("warn", "end-2l", "end-1l")
-            self.log_text.tag_configure("warn", foreground="#fbbf24")
+            self.log_text.tag_configure("warn", foreground="#b25000")
         elif level == "err":
             self.log_text.tag_add("err", "end-2l", "end-1l")
-            self.log_text.tag_configure("err", foreground="#f87171")
+            self.log_text.tag_configure("err", foreground="#d70015")
 
     def _clear_log(self):
         self.log_text.configure(state="normal")
@@ -776,7 +1213,14 @@ class App(tk.Tk):
                 for ln in OCR_LOG.read_text(encoding="utf-8", errors="replace").splitlines()[-300:]:
                     parts = ln.split("\t")
                     if len(parts) == 5:
-                        self.tree.insert("", "end", values=tuple(parts))
+                        vals = list(parts)
+                        if vals[4] == "-":
+                            vals[4] = "—"
+                        if vals[4] not in ("—", ""):
+                            tag = "hit"
+                        else:
+                            tag = "odd" if len(self.tree.get_children()) % 2 else "even"
+                        self.tree.insert("", "end", values=tuple(vals), tags=(tag,))
                 self.tree.yview_moveto(1.0)
         except Exception:
             pass
@@ -845,10 +1289,13 @@ class App(tk.Tk):
             cv2.rectangle(vis, (max(0, x - 40), max(0, y - 18)),
                           (min(w - 1, x + 120), min(h - 1, y + 18)), color, thickness)
 
-        # 缩放到预览区
-        max_h = 560
-        scale = min(1.0, max_h / h)
-        disp_w, disp_h = int(w * scale), int(h * scale)
+        # 缩放到竖屏手机屏幕区域
+        self.phone.set_ratio(w / h if h else 0.45)
+        scr_w, scr_h = self.phone.screen_size()
+        if scr_w < 40 or scr_h < 40:
+            scr_w, scr_h = 400, 880
+        scale = max(0.05, min(scr_w / w, scr_h / h))
+        disp_w, disp_h = max(1, int(w * scale)), max(1, int(h * scale))
         rgb = cv2.cvtColor(vis, cv2.COLOR_BGR2RGB)
         rgb = cv2.resize(rgb, (disp_w, disp_h), interpolation=cv2.INTER_AREA)
         img = Image.fromarray(rgb)
@@ -862,7 +1309,7 @@ class App(tk.Tk):
         rows = []
         seen = set()
         for b in boxes[:30]:
-            hit = b.matched or "-"
+            hit = b.matched or "—"
             key = (b.text[:28], hit)
             if key in seen:
                 continue
@@ -874,7 +1321,11 @@ class App(tk.Tk):
         if not new_rows:
             return
         for r in new_rows:
-            self.tree.insert("", "end", values=r)
+            if r[4] not in ("-", "—", ""):
+                tag = "hit"
+            else:
+                tag = "odd" if len(self.tree.get_children()) % 2 else "even"
+            self.tree.insert("", "end", values=r, tags=(tag,))
         children = self.tree.get_children()
         if len(children) > 500:
             for iid in children[: len(children) - 500]:
@@ -899,6 +1350,8 @@ class App(tk.Tk):
                     self.log(msg, level)
                 elif kind[0] == "frame":
                     _, latest_frame, latest_boxes = kind
+                elif kind[0] == "day":
+                    self.day_var.set(f"第 {kind[1]} 日")
                 elif kind[0] == "stat":
                     _, clicks, rounds, elapsed, extra = kind
                     self.stat_var.set(
@@ -1014,6 +1467,7 @@ class App(tk.Tk):
             ocr_gap = 0.0
             last_cd: Optional[int] = None
             last_cd_at = 0.0
+            last_day: Optional[int] = None
             while not self.stop_event.is_set():
                 # 预览始终跟最新影像帧
                 frame = live.latest()
@@ -1038,6 +1492,11 @@ class App(tk.Tk):
                 boxes = run_ocr(frame)
                 sh, sw = frame.shape[:2]
                 focus = filter_focus(boxes, sw, sh)
+                day = parse_reward_day(boxes)
+                if day is not None and day != last_day:
+                    last_day = day
+                    self.msg_q.put(("day", day))
+                    self.msg_q.put(("log", f"识别到奖励进度：第 {day} 日", "click"))
                 self.msg_q.put(("frame", frame.copy(), focus))
                 self.rounds += 1
 

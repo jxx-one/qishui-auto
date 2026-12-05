@@ -11,7 +11,7 @@ pip install pyinstaller
 ## 2. 打包 GUI 版
 
 ```bash
-python -m PyInstaller --noconfirm --onefile --windowed --name QishuiAdGUI ^
+python -m PyInstaller --noconfirm --onefile --windowed --name qishui-auto ^
   --collect-all rapidocr_onnxruntime ^
   --collect-all onnxruntime ^
   --collect-all cv2 ^
@@ -28,7 +28,7 @@ python -m PyInstaller --noconfirm --onefile --windowed --name QishuiAdGUI ^
 
 PowerShell 用反引号 `` ` `` 换行，或写成一行。
 
-产物：`dist\QishuiAdGUI.exe`
+产物：`dist\qishui-auto.exe`
 
 ## 3. 打包命令行版
 
@@ -46,7 +46,7 @@ python -m PyInstaller --noconfirm --onefile --console --name QishuiAdBot ^
 
 ```
 发布包/
-├── QishuiAdGUI.exe
+├── qishui-auto.exe
 └── scrcpy/          # 可选，高帧率预览
     ├── scrcpy.exe
     └── ...
@@ -62,7 +62,7 @@ python -m PyInstaller --noconfirm --onefile --console --name QishuiAdBot ^
 
 ## 6. 一键脚本（推荐）
 
-双击 `build_exe.bat`，会自动安装依赖并执行上面的 PyInstaller 命令，产物在 `dist\QishuiAdGUI.exe`。
+双击 `build_exe.bat`，会自动安装依赖并执行上面的 PyInstaller 命令，产物在 `dist\qishui-auto.exe`。
 
 本仓库已在 Python 3.14.10 + PyInstaller 6.22.3 上验证通过。若你的 Python 版本过新导致 PyInstaller 安装失败，换 Python 3.12 再打包即可。
 
@@ -72,7 +72,7 @@ exe 本身不包含 adb。目标电脑要么安装 platform-tools 并加入 PATH
 
 ```
 发布包/
-├── QishuiAdGUI.exe
+├── qishui-auto.exe
 ├── platform-tools/          # 至少 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll
 └── scrcpy/                  # 可选，高帧率预览
 ```
