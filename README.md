@@ -58,7 +58,6 @@ A/
 ├── qishui_ad_bot.py      # 命令行版
 ├── live_screen.py        # 实时影像（scrcpy / screencap）
 ├── requirements.txt      # Python 依赖
-├── 启动.bat              # 源码启动（Windows）
 ├── build_exe.bat         # 可选：打包单文件 exe
 ├── README.md             # 本说明
 ├── docs/                 # 分步图文文档
@@ -95,8 +94,6 @@ python -m pip install -r requirements.txt
 ## 六、运行
 
 **GUI（推荐）**
-
-双击 `启动.bat`，或：
 
 ```powershell
 python qishui_ad_gui.py
