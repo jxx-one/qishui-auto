@@ -1,0 +1,94 @@
+# 打包为 EXE（可选）
+
+给没有 Python 环境的用户使用时，可打包成单文件 exe。
+
+## 1. 安装 PyInstaller
+
+```bash
+pip install pyinstaller
+```
+
+## 2. 打包 GUI 版
+
+```bash
+python -m PyInstaller --noconfirm --onefile --windowed --name QishuiAdGUI ^
+  --collect-all rapidocr_onnxruntime ^
+  --collect-all onnxruntime ^
+  --collect-all cv2 ^
+  --hidden-import numpy ^
+  --hidden-import PIL ^
+  --hidden-import PIL.ImageTk ^
+  --hidden-import tkinter ^
+  --hidden-import live_screen ^
+  --hidden-import win32file ^
+  --hidden-import win32pipe ^
+  --hidden-import av ^
+  qishui_ad_gui.py
+```
+
+PowerShell 用反引号 `` ` `` 换行，或写成一行。
+
+产物：`dist\QishuiAdGUI.exe`
+
+## 3. 打包命令行版
+
+```bash
+python -m PyInstaller --noconfirm --onefile --console --name QishuiAdBot ^
+  --collect-all rapidocr_onnxruntime ^
+  --collect-all onnxruntime ^
+  --collect-all cv2 ^
+  --hidden-import numpy ^
+  --hidden-import live_screen ^
+  qishui_ad_bot.py
+```
+
+## 4. 发布目录结构
+
+```
+发布包/
+├── QishuiAdGUI.exe
+└── scrcpy/          # 可选，高帧率预览
+    ├── scrcpy.exe
+    └── ...
+```
+
+**不要只拷贝 exe**，若使用 scrcpy 预览，需连同 `scrcpy\` 文件夹一起分发。
+
+## 5. 说明
+
+- OCR 模型会打进 exe，体积约 100MB+ 属正常
+- 首次启动会解压临时文件并加载 OCR，约几秒
+- `--windowed` 用于 GUI 无黑框；命令行版用 `--console`
+
+## 6. 一键脚本（推荐）
+
+双击 `build_exe.bat`，会自动安装依赖并执行上面的 PyInstaller 命令，产物在 `dist\QishuiAdGUI.exe`。
+
+本仓库已在 Python 3.14.10 + PyInstaller 6.22.3 上验证通过。若你的 Python 版本过新导致 PyInstaller 安装失败，换 Python 3.12 再打包即可。
+
+## 7. 目标电脑需要 adb
+
+exe 本身不包含 adb。目标电脑要么安装 platform-tools 并加入 PATH，要么把 `platform-tools` 文件夹放到 exe 同目录（程序会自动找 `exe目录\platform-tools\adb.exe`）：
+
+```
+发布包/
+├── QishuiAdGUI.exe
+├── platform-tools/          # 至少 adb.exe、AdbWinApi.dll、AdbWinUsbApi.dll
+└── scrcpy/                  # 可选，高帧率预览
+```
+
+本仓库已附带 `scrcpy/`（v5.0.1），把整个文件夹放到 exe 同目录即可启用 30 FPS 实时影像；没有 scrcpy 时回退到 screencap（约 1 FPS）。
+
+运行后会在程序目录自动生成 `logs/gui.log`（运行日志）和 `logs/ocr.log`（识别历史），重启后自动回读。
+
+## 8. 启动前自动初始化 ADB
+
+程序启动时会先检查 ADB 连接：
+
+- 能直接看到设备 → 直接进入主界面，不会弹任何权限框
+- 检测到 ADB 接口但 `adb devices` 看不到设备（GUID 被系统重置、设备被禁用等）→ 自动请求管理员权限，执行：启用设备 → 写入 Google 的 ADB 接口 GUID → 重启设备节点 → 重启 adb，然后进入主界面
+- 其他电脑首次运行时可能弹 UAC，点「是」即可；拒绝也不影响程序启动，只是 USB 可能连不上
+
+修复日志在 `%TEMP%\qishui_ad_init.log`。如果目标电脑完全没有安装手机的 USB 驱动（设备管理器里是未知设备），程序无法安装驱动，需要先装厂商驱动或 platform-tools 驱动。
+
+

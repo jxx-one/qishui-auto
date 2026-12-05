@@ -1,0 +1,8 @@
+﻿__pycache__/
+*.py[cod]
+logs/
+debug_clicks/
+dist/
+build/
+*.spec
+.venv/
