@@ -9,7 +9,7 @@ if errorlevel 1 goto :fail
 
 echo.
 echo ==== 2/3 Build single-file exe ====
-python -m PyInstaller --noconfirm --clean --onefile --windowed --name QishuiAdGUI ^
+python -m PyInstaller --noconfirm --clean --onefile --windowed --name qishui-auto ^
   --collect-all rapidocr_onnxruntime ^
   --collect-all onnxruntime ^
   --collect-all cv2 ^
@@ -27,7 +27,7 @@ if errorlevel 1 goto :fail
 
 echo.
 echo ==== 3/3 Done ====
-echo Output: dist\QishuiAdGUI.exe  (single file, scrcpy+adb inside)
+echo Output: dist\qishui-auto.exe  (single file, scrcpy+adb inside)
 echo First launch may ask for admin to fix the ADB USB driver.
 pause
 exit /b 0
