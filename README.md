@@ -66,7 +66,7 @@ A/
 └── logs/                 # 运行后自动生成
 ```
 
-本目录是**纯源码**，不包含 exe、build、dist 等构建产物。
+本目录是**纯源码**，不包含 exe、build、dist 等构建产物。构建好的exe文件见打包
 
 ---
 
@@ -81,7 +81,7 @@ A/
 
 ## 五、安装
 
-在 `A` 目录打开命令行：
+在 `项目` 目录打开命令行：
 
 ```powershell
 python -m pip install -r requirements.txt
@@ -109,7 +109,7 @@ python qishui_ad_bot.py
 
 ## 七、使用步骤
 
-1. 手机打开 USB 调试，插好数据线，手机上点「允许 USB 调试」（建议勾选「一律允许」）
+1. 安卓手机打开 USB 调试，插好数据线，手机上点「允许 USB 调试」（建议勾选「一律允许」）
 2. 在手机上打开目标 App 的看广告页面，保持屏幕常亮
 3. 启动程序。首次启动若检测到 ADB 驱动异常，会弹出 UAC，点「是」让它自动修复
 4. 点顶部 **启动**，左侧手机框出现实时画面后开始自动识别和点击
@@ -168,7 +168,7 @@ python qishui_ad_gui.py
 
 ---
 
-## 十一、打包为 EXE（可选，本目录未预编译）
+## 十一、打包为 EXE（可选）
 
 **方式一**：双击 `build_exe.bat`
 
@@ -249,7 +249,3 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name qishui-aut
 程序会使用第一个已授权设备；建议只保留一台手机。
 
 ---
-
-## 十四、许可
-
-MIT，见 `LICENSE`。
