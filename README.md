@@ -205,7 +205,3 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name QishuiAdGU
 | `FROZEN_CD_SECONDS` | 倒计时多久不变判定为冻结 |
 
 ---
-
-## 十三、许可
-
-MIT，见 `LICENSE`。
