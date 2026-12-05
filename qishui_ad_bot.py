@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-汽水音乐 · 自动看广告领时长
+qishui-auto · 自动看广告（CLI）
 
 原理：
   1. ADB 截取手机屏幕
@@ -468,7 +468,7 @@ def filter_focus(boxes: list[OcrBox], sw: int, sh: int) -> list[OcrBox]:
 def main() -> None:
     global DEVICE_SERIAL
 
-    print("🚀 汽水音乐 · 自动看广告脚本")
+    print("🚀 qishui-auto · 自动看广告")
     print(f"   ADB     : {ADB}")
     devices_out = run_adb_global_text(["devices"]) if Path(ADB).exists() or which(ADB) else ""
     ready = [s for s, st in parse_adb_devices(devices_out) if st == "device"]
