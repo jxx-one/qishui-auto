@@ -1,6 +1,6 @@
 # -*- coding: utf-8 -*-
 """
-汽水音乐 · 自动看广告 GUI 版
+qishui-auto · 自动看广告（GUI）
 实时手机截图预览 + OCR 识别信息 + 自动点击 + 运行日志
 """
 
@@ -599,7 +599,7 @@ except Exception as e:  # pragma: no cover
 class App(tk.Tk):
     def __init__(self):
         super().__init__()
-        self.title("汽水音乐 · 自动看广告 GUI")
+        self.title("qishui-auto · 自动看广告")
         self.geometry("1180x760")
         self.minsize(980, 640)
         self.configure(bg="#1e1f26")
@@ -648,7 +648,7 @@ class App(tk.Tk):
         # 顶栏
         top = ttk.Frame(self, padding=(12, 10))
         top.pack(fill="x")
-        ttk.Label(top, text="汽水音乐 · 自动看广告", style="Header.TLabel").pack(side="left")
+        ttk.Label(top, text="qishui-auto · 自动看广告", style="Header.TLabel").pack(side="left")
         self.status_var = tk.StringVar(value="就绪")
         ttk.Label(top, textvariable=self.status_var, style="Status.TLabel").pack(side="left", padx=16)
 
