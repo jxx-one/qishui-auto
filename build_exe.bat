@@ -10,10 +10,12 @@ if errorlevel 1 goto :fail
 echo.
 echo ==== 2/3 Build single-file exe ====
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name qishui-auto ^
+  --icon "assets\qishui-auto.ico" ^
   --collect-all rapidocr_onnxruntime ^
   --collect-all onnxruntime ^
   --collect-all cv2 ^
   --add-data "scrcpy;scrcpy" ^
+  --add-data "assets\icon_src.png;assets" ^
   --hidden-import numpy ^
   --hidden-import PIL ^
   --hidden-import PIL.ImageTk ^

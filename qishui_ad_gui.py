@@ -25,7 +25,7 @@ import cv2
 import numpy as np
 from PIL import Image, ImageDraw, ImageTk
 
-from live_screen import LiveScreen, app_dir, find_scrcpy
+from live_screen import LiveScreen, app_dir, bundle_dir, find_scrcpy
 
 # ---------------- 控制台/编码 ----------------
 for _s in (sys.stdout, sys.stderr):
@@ -56,7 +56,8 @@ BOTTOM_TARGETS = {"继续观看"}
 # 「继续观看」一起睡过去；缩短等待，最多 6 秒就重新看一眼屏幕。
 MAX_COUNTDOWN_WAIT = 6.0
 # 同一个倒计时数值持续超过该时长，判定为冻结（视频被弹窗暂停，倒计时不走）。
-FROZEN_CD_SECONDS = 2.0
+# 留足余量避免 ADB/帧卡顿导致数值短暂不变被误判；另需连续两帧不变才确认。
+FROZEN_CD_SECONDS = 3.5
 
 # ROI 放宽：按钮常在底部，旧值会把 y>0.92 的「领取奖励」滤掉导致只识别不点击
 TARGET_ROI = {
@@ -84,6 +85,15 @@ DEBUG_DIR = SCRIPT_DIR / "debug_clicks"
 LOG_DIR = SCRIPT_DIR / "logs"
 LOG_FILE = LOG_DIR / "gui.log"
 OCR_LOG = LOG_DIR / "ocr.log"
+
+
+def _resource_path(rel: str) -> Path:
+    """打包内置资源优先取 _MEIPASS，其次源码目录 / exe 旁目录。"""
+    for base in (bundle_dir(), SCRIPT_DIR, Path(__file__).resolve().parent):
+        p = base / rel
+        if p.is_file():
+            return p
+    return bundle_dir() / rel
 # =========================================================
 
 
@@ -95,9 +105,11 @@ def find_adb() -> str:
     if env_adb and Path(env_adb).is_file():
         return env_adb
     # 和 scrcpy 用同一个 adb，版本不一致会互相 kill server
-    local = SCRIPT_DIR / "scrcpy" / "adb.exe"
-    if local.is_file():
-        return str(local)
+    # 打包 onefile 后内置资源解压到 _MEIPASS（bundle_dir），源码运行时是源码目录
+    for base in (SCRIPT_DIR, bundle_dir()):
+        local = base / "scrcpy" / "adb.exe"
+        if local.is_file():
+            return str(local)
     hit = which("adb") or which("adb.exe")
     if hit:
         return hit
@@ -120,20 +132,60 @@ ADB = find_adb()
 # 一键启动器可通过 QISHUI_DEVICE_SERIAL 指定模拟器设备
 FORCED_SERIAL = os.environ.get("QISHUI_DEVICE_SERIAL", "").strip() or None
 DEVICE_SERIAL: Optional[str] = FORCED_SERIAL
+# DEVICE_SERIAL 被设备探测线程和工作线程共同读写，加锁避免竞争
+_serial_lock = threading.Lock()
+# adb 命令串行锁：设备信息轮询线程与工作线程不要并发打 adb，避免偶发 device offline
+_adb_lock = threading.Lock()
 
 # Windows: 调用 adb 时不弹出黑色控制台窗口
 CREATE_NO_WINDOW = 0x08000000
 _NO_WINDOW = {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
+# adb.exe 依赖同目录的 AdbWinApi.dll / AdbWinUsbApi.dll，显式带上其工作目录，
+# 避免 onefile 解压到 _MEIPASS 后从其他工作目录启动时找不到 DLL。
+_ADB_CWD = str(Path(ADB).parent) if ADB and Path(ADB).is_file() else None
 
 
 def adb_args(args: list[str]) -> list[str]:
-    if DEVICE_SERIAL:
-        return [ADB, "-s", DEVICE_SERIAL, *args]
+    with _serial_lock:
+        serial = DEVICE_SERIAL
+    if serial:
+        return [ADB, "-s", serial, *args]
     return [ADB, *args]
 
 
 def run_adb(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
-    return subprocess.run(adb_args(args), capture_output=True, timeout=timeout, **_NO_WINDOW)
+    with _adb_lock:
+        return subprocess.run(adb_args(args), capture_output=True, timeout=timeout,
+                              cwd=_ADB_CWD, **_NO_WINDOW)
+
+
+def _kill_scrcpy_by_name() -> None:
+    """psutil 不可用时，按映像名结束残留 scrcpy.exe 及其子进程。"""
+    if os.name != "nt":
+        return
+    try:
+        subprocess.run(["taskkill", "/IM", "scrcpy.exe", "/T", "/F"],
+                       capture_output=True, timeout=8, **_NO_WINDOW)
+    except Exception:
+        pass
+
+
+def _scrcpy_residual_processes() -> list:
+    """列出本机残留的 scrcpy.exe 进程；psutil 不可用时返回空并交由 taskkill 兜底。"""
+    procs = []
+    if os.name != "nt":
+        return procs
+    try:
+        import psutil  # type: ignore
+        for p in psutil.process_iter(["name", "exe"]):
+            try:
+                if (p.info.get("name") or "").lower() == "scrcpy.exe":
+                    procs.append(p)
+            except Exception:
+                continue
+    except Exception:
+        _kill_scrcpy_by_name()
+    return procs
 
 
 def run_adb_text(args: list[str], timeout: int = 15) -> str:
@@ -143,7 +195,9 @@ def run_adb_text(args: list[str], timeout: int = 15) -> str:
 
 def run_adb_global(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
     # 查设备列表时不带 -s，避免多设备时报错
-    return subprocess.run([ADB, *args], capture_output=True, timeout=timeout, **_NO_WINDOW)
+    with _adb_lock:
+        return subprocess.run([ADB, *args], capture_output=True, timeout=timeout,
+                              cwd=_ADB_CWD, **_NO_WINDOW)
 
 
 def run_adb_global_text(args: list[str], timeout: int = 15) -> str:
@@ -214,9 +268,12 @@ def _has_adb_interface() -> bool:
 
 def ensure_adb_ready() -> str:
     """启动前初始化 ADB：有 ADB 接口但 adb 看不到设备时，提权修复 GUID/禁用状态。"""
+    # 调试/免提权环境可通过环境变量跳过整个初始化流程
+    if os.environ.get("QISHUI_SKIP_ADB_INIT", "").strip() in ("1", "true", "True"):
+        return ""
     try:
         out = subprocess.run([ADB, "devices"], capture_output=True, text=True,
-                             timeout=10, **_NO_WINDOW).stdout
+                             timeout=10, cwd=_ADB_CWD, **_NO_WINDOW).stdout
     except Exception:
         out = ""
     if any(st == "device" for _, st in parse_adb_devices(out)):
@@ -244,11 +301,13 @@ def ensure_adb_ready() -> str:
         return "ADB 初始化：需要管理员权限修复 USB 驱动，提权被取消"
 
     try:
-        subprocess.run([ADB, "kill-server"], capture_output=True, timeout=10, **_NO_WINDOW)
-        subprocess.run([ADB, "start-server"], capture_output=True, timeout=10, **_NO_WINDOW)
+        subprocess.run([ADB, "kill-server"], capture_output=True, timeout=10,
+                       cwd=_ADB_CWD, **_NO_WINDOW)
+        subprocess.run([ADB, "start-server"], capture_output=True, timeout=10,
+                        cwd=_ADB_CWD, **_NO_WINDOW)
         time.sleep(1.0)
         out = subprocess.run([ADB, "devices"], capture_output=True, text=True,
-                             timeout=10, **_NO_WINDOW).stdout
+                             timeout=10, cwd=_ADB_CWD, **_NO_WINDOW).stdout
     except Exception as e:
         return f"ADB 初始化：修复后重启 adb 失败（{e}）"
     if any(st == "device" for _, st in parse_adb_devices(out)):
@@ -434,7 +493,9 @@ def run_ocr(screen: np.ndarray) -> list[OcrBox]:
     if w > OCR_MAX_WIDTH:
         scale = OCR_MAX_WIDTH / w
         img = cv2.resize(screen, (OCR_MAX_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
-    result, _ = get_ocr()(img)
+    raw = get_ocr()(img)
+    # 兼容新旧 RapidOCR：返回 (result, elapse) 或直接 result 列表
+    result = raw[0] if isinstance(raw, tuple) and raw else raw
     boxes: list[OcrBox] = []
     if not result:
         return boxes
@@ -507,10 +568,10 @@ def parse_countdown_seconds(boxes: list[OcrBox]) -> Optional[int]:
 
 
 def _cn_int(s: str) -> Optional[int]:
-    """阿拉伯数字或简单中文数字 → int。"""
+    """阿拉伯数字或简单中文数字 → int（支持 一~九、十、十一~十九、二十~二十九 等）。"""
     if s.isdigit():
         return int(s)
-    digits = {"一": 1, "二": 2, "三": 3, "四": 4, "五": 5,
+    digits = {"一": 1, "二": 2, "两": 2, "三": 3, "四": 4, "五": 5,
               "六": 6, "七": 7, "八": 8, "九": 9}
     if s == "十":
         return 10
@@ -892,6 +953,8 @@ class App(tk.Tk):
         self.stop_event = threading.Event()
         self.worker: Optional[threading.Thread] = None
         self.running = False
+        self._live: Optional[LiveScreen] = None
+        self._closing = False
         self.clicks = 0
         self.rounds = 0
         self.started_at = 0.0
@@ -903,6 +966,7 @@ class App(tk.Tk):
         self._build_style()
         self._build_ui()
         self._load_histories()
+        self.protocol("WM_DELETE_WINDOW", self._on_close)
         self.after(120, self._poll_queue)
 
         # 启动时探测设备 + 周期刷新手机信息
@@ -912,7 +976,18 @@ class App(tk.Tk):
 
     @staticmethod
     def _logo(size: int = 44):
-        """圆角蓝色应用图标：白色播放三角。"""
+        """应用图标：优先加载 assets/icon_src.png，缺失时回退蓝底白三角。"""
+        icon_path = _resource_path(Path("assets") / "icon_src.png")
+        try:
+            if icon_path.is_file():
+                im = Image.open(icon_path).convert("RGBA")
+                side = min(im.size)
+                left = (im.width - side) // 2
+                top = (im.height - side) // 2
+                im = im.crop((left, top, left + side, top + side))
+                return ImageTk.PhotoImage(im.resize((size, size), Image.LANCZOS))
+        except Exception:
+            pass
         n = size * 4
         im = Image.new("RGBA", (n, n), (0, 0, 0, 0))
         d = ImageDraw.Draw(im)
@@ -1273,7 +1348,14 @@ class App(tk.Tk):
         )
         if not path:
             return
-        cv2.imwrite(path, self._last_frame)
+        suffix = Path(path).suffix.lower()
+        if suffix in (".jpg", ".jpeg"):
+            ok = cv2.imwrite(path, self._last_frame, [cv2.IMWRITE_JPEG_QUALITY, 92])
+        else:
+            ok = cv2.imwrite(path, self._last_frame)
+        if not ok:
+            messagebox.showerror("保存失败", "截图写入失败，请检查路径是否可写")
+            return
         self.log(f"截图已保存: {path}")
 
     def _update_preview(self, frame: np.ndarray, boxes: list[OcrBox]):
@@ -1361,7 +1443,8 @@ class App(tk.Tk):
                     _, serial, text = kind
                     if serial:
                         global DEVICE_SERIAL
-                        DEVICE_SERIAL = FORCED_SERIAL or serial
+                        with _serial_lock:
+                            DEVICE_SERIAL = FORCED_SERIAL or serial
                         self.status_var.set(f"设备: {text}")
                         self.log(f"已连接设备: {text}", "info")
                     else:
@@ -1413,6 +1496,37 @@ class App(tk.Tk):
         self.status_var.set("正在停止…")
         self.log("收到停止指令", "warn")
 
+    def _cleanup_background(self):
+        """窗口关闭时停止影像流并结束残留的 scrcpy / adb 后台进程。"""
+        if self._closing:
+            return
+        self._closing = True
+        self.stop_event.set()
+        # 停掉实时影像流（内部会 kill scrcpy 子进程）
+        if self._live is not None:
+            try:
+                self._live.stop()
+            except Exception:
+                pass
+        # 结束本机由本程序拉起的 scrcpy.exe 残留进程
+        try:
+            for proc in _scrcpy_residual_processes():
+                try:
+                    proc.terminate()
+                except Exception:
+                    pass
+        except Exception:
+            pass
+        # 关闭 adb server，避免 adb.exe 常驻后台
+        try:
+            run_adb_global(["kill-server"], timeout=8)
+        except Exception:
+            pass
+
+    def _on_close(self):
+        self._cleanup_background()
+        self.destroy()
+
     def _worker_loop(self):
         global DEVICE_SERIAL
         live: Optional[LiveScreen] = None
@@ -1425,13 +1539,15 @@ class App(tk.Tk):
                     self.msg_q.put(("log", f"指定设备未连接: {FORCED_SERIAL}", "err"))
                     self.msg_q.put(("stopped",))
                     return
-                DEVICE_SERIAL = FORCED_SERIAL
+                with _serial_lock:
+                    DEVICE_SERIAL = FORCED_SERIAL
             else:
                 if not ready:
                     self.msg_q.put(("log", "未检测到已授权设备，请开启 USB 调试", "err"))
                     self.msg_q.put(("stopped",))
                     return
-                DEVICE_SERIAL = ready[0]
+                with _serial_lock:
+                    DEVICE_SERIAL = ready[0]
                 if len(ready) > 1:
                     self.msg_q.put(("log", f"多设备，使用 {ready[0]}", "warn"))
 
@@ -1459,14 +1575,17 @@ class App(tk.Tk):
                 on_log=lambda s: self.msg_q.put(("log", s, "info")),
                 screen_off=bool(self.screen_off_var.get()),
             )
+            self._live = live
             live.start()
 
             miss = 0
             last_seq = -1
             last_click: dict[tuple, float] = {}
+            last_click_cleanup = 0.0
             ocr_gap = 0.0
             last_cd: Optional[int] = None
             last_cd_at = 0.0
+            cd_stable_frames = 0  # 倒计时数值连续不变的帧数，避免单帧卡顿误判冻结
             last_day: Optional[int] = None
             while not self.stop_event.is_set():
                 # 预览始终跟最新影像帧
@@ -1513,7 +1632,13 @@ class App(tk.Tk):
                 if cd != last_cd:
                     last_cd = cd
                     last_cd_at = now
-                frozen = cd is not None and cd >= 1 and (now - last_cd_at) >= FROZEN_CD_SECONDS
+                    cd_stable_frames = 0
+                else:
+                    cd_stable_frames += 1
+                # 冻结需同时满足：数值持续超过阈值、且连续多帧不变，排除单帧 ADB/解码卡顿
+                frozen = (cd is not None and cd >= 1
+                          and (now - last_cd_at) >= FROZEN_CD_SECONDS
+                          and cd_stable_frames >= 2)
                 paused = has_continue_watch(boxes, sw, sh)
 
                 if should_sleep_countdown(in_ad, cd, paused, frozen):
@@ -1534,6 +1659,10 @@ class App(tk.Tk):
                     x, y = map_to_device(fx, fy, sw, sh, dev_w, dev_h)
                     # 同点防抖：2 秒内不重复点同一按钮
                     now = time.time()
+                    # 定期清理过期防抖记录，避免长时间挂机字典只增不减
+                    if now - last_click_cleanup > 10.0:
+                        last_click = {k: t for k, t in last_click.items() if now - t < 2.0}
+                        last_click_cleanup = now
                     key = (target, x, y)
                     if key in last_click and now - last_click[key] < 2.0:
                         self.msg_q.put(("log", f"跳过重复点击「{target}」@({x},{y})", "warn"))
@@ -1595,6 +1724,18 @@ class App(tk.Tk):
             self.msg_q.put(("stopped",))
 
 
+def _write_crash(exc_type, exc_value, exc_tb) -> None:
+    """windowed 打包后无控制台，把未捕获异常落到 logs/crash.log 便于排查。"""
+    import traceback
+    try:
+        LOG_DIR.mkdir(parents=True, exist_ok=True)
+        with open(LOG_DIR / "crash.log", "a", encoding="utf-8") as f:
+            f.write(f"\n=== {datetime.now().strftime('%Y-%m-%d %H:%M:%S')} ===\n")
+            traceback.print_exception(exc_type, exc_value, exc_tb, file=f)
+    except Exception:
+        pass
+
+
 def main():
     init_msg = ensure_adb_ready()
     app = App()
@@ -1604,4 +1745,6 @@ def main():
 
 
 if __name__ == "__main__":
+    # 捕获主线程未处理异常并落盘；工作线程异常已在 _worker_loop 内记录
+    sys.excepthook = _write_crash
     main()

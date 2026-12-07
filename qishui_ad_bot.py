@@ -31,7 +31,7 @@ import numpy as np
 import random
 from rapidocr_onnxruntime import RapidOCR
 
-from live_screen import LiveScreen
+from live_screen import LiveScreen, app_dir, bundle_dir
 
 # ---------------- 控制台编码（Windows GBK 崩溃防护） ----------------
 for _s in (sys.stdout, sys.stderr):
@@ -86,14 +86,11 @@ NO_COOLDOWN_TARGETS = {"领取成功", "领取奖励", "领取", "我知道了"}
 # 「继续观看」一起睡过去；缩短等待，最多 6 秒就重新看一眼屏幕。
 MAX_COUNTDOWN_WAIT = 6.0
 # 同一个倒计时数值持续超过该时长，判定为冻结（视频被弹窗暂停，倒计时不走）。
-FROZEN_CD_SECONDS = 2.0
+# 留足余量避免 ADB/帧卡顿导致数值短暂不变被误判；另需连续两帧不变才确认。
+FROZEN_CD_SECONDS = 3.5
 # ===========================================================
 
-SCRIPT_DIR = (
-    Path(sys.executable).resolve().parent
-    if getattr(sys, "frozen", False)
-    else Path(__file__).resolve().parent
-)
+SCRIPT_DIR = app_dir()
 DEBUG_DIR = SCRIPT_DIR / "debug_clicks"
 
 # OCR 常见错字映射
@@ -122,9 +119,11 @@ def find_adb() -> str:
     if env_adb and Path(env_adb).is_file():
         return env_adb
     # 和 scrcpy 用同一个 adb，版本不一致会互相 kill server
-    local = SCRIPT_DIR / "scrcpy" / "adb.exe"
-    if local.is_file():
-        return str(local)
+    # 打包 onefile 后内置资源解压到 _MEIPASS（bundle_dir），源码运行时是源码目录
+    for base in (SCRIPT_DIR, bundle_dir()):
+        local = base / "scrcpy" / "adb.exe"
+        if local.is_file():
+            return str(local)
     hit = which("adb") or which("adb.exe")
     if hit:
         return hit
@@ -151,6 +150,9 @@ _last_click: dict[tuple, float] = {}
 # Windows: 调用 adb 时不弹出黑色控制台窗口
 CREATE_NO_WINDOW = 0x08000000
 _NO_WINDOW = {"creationflags": CREATE_NO_WINDOW} if os.name == "nt" else {}
+# adb.exe 依赖同目录的 AdbWinApi.dll / AdbWinUsbApi.dll，显式带上其工作目录，
+# 避免 onefile 解压到 _MEIPASS 后从其他工作目录启动时找不到 DLL。
+_ADB_CWD = str(Path(ADB).parent) if ADB and Path(ADB).is_file() else None
 
 
 def adb_args(args: list[str]) -> list[str]:
@@ -160,7 +162,8 @@ def adb_args(args: list[str]) -> list[str]:
 
 
 def run_adb(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
-    return subprocess.run(adb_args(args), capture_output=True, timeout=timeout, **_NO_WINDOW)
+    return subprocess.run(adb_args(args), capture_output=True, timeout=timeout,
+                          cwd=_ADB_CWD, **_NO_WINDOW)
 
 
 def run_adb_text(args: list[str], timeout: int = 15) -> str:
@@ -170,7 +173,8 @@ def run_adb_text(args: list[str], timeout: int = 15) -> str:
 
 def run_adb_global(args: list[str], timeout: int = 15) -> subprocess.CompletedProcess:
     # 查设备列表时不带 -s，避免多设备时报错
-    return subprocess.run([ADB, *args], capture_output=True, timeout=timeout, **_NO_WINDOW)
+    return subprocess.run([ADB, *args], capture_output=True, timeout=timeout,
+                          cwd=_ADB_CWD, **_NO_WINDOW)
 
 
 def run_adb_global_text(args: list[str], timeout: int = 15) -> str:
@@ -225,7 +229,11 @@ def tap(x: int, y: int) -> None:
     time.sleep(random.uniform(0.03, 0.15))
     jx = random.randint(-CLICK_JITTER, CLICK_JITTER)
     jy = random.randint(-CLICK_JITTER, CLICK_JITTER)
-    tx, ty = max(2, int(x) + jx), max(2, int(y) + jy)
+    tx, ty = int(x) + jx, int(y) + jy
+    if DEV_W:
+        tx = max(2, min(tx, DEV_W - 2))
+    if DEV_H:
+        ty = max(2, min(ty, DEV_H - 2))
     run_adb(["shell", "input", "tap", str(tx), str(ty)])
 
 
@@ -305,7 +313,9 @@ def run_ocr(screen: np.ndarray) -> list[OcrBox]:
         scale = OCR_MAX_WIDTH / w
         img = cv2.resize(screen, (OCR_MAX_WIDTH, int(h * scale)), interpolation=cv2.INTER_AREA)
 
-    result, _ = get_ocr()(img)
+    raw = get_ocr()(img)
+    # 兼容新旧 RapidOCR：返回 (result, elapse) 或直接 result 列表
+    result = raw[0] if isinstance(raw, tuple) and raw else raw
     boxes: list[OcrBox] = []
     if not result:
         return boxes
@@ -371,6 +381,9 @@ def find_and_click(screen: np.ndarray, boxes: list[OcrBox]) -> Optional[str]:
         fx, fy = int(round(cx)), int(round(cy))
         x, y = map_to_device(fx, fy, sw, sh, DEV_W, DEV_H)
         now = time.time()
+        # 定期清理过期防抖记录，避免长时间挂机字典只增不减
+        for k in [k for k, t in _last_click.items() if now - t >= 2.0]:
+            _last_click.pop(k, None)
         key = (target, x, y)
         if key in _last_click and now - _last_click[key] < 2.0:
             return None
@@ -467,10 +480,25 @@ def filter_focus(boxes: list[OcrBox], sw: int, sh: int) -> list[OcrBox]:
 
 def main() -> None:
     global DEVICE_SERIAL
+    import atexit
+
+    def _shutdown():
+        # 退出时结束残留 scrcpy，并关闭 adb server，避免后台常驻
+        try:
+            subprocess.run(["taskkill", "/IM", "scrcpy.exe", "/T", "/F"],
+                           capture_output=True, timeout=8, **_NO_WINDOW)
+        except Exception:
+            pass
+        try:
+            run_adb_global(["kill-server"], timeout=8)
+        except Exception:
+            pass
+
+    atexit.register(_shutdown)
 
     print("🚀 qishui-auto · 自动看广告")
     print(f"   ADB     : {ADB}")
-    devices_out = run_adb_global_text(["devices"]) if Path(ADB).exists() or which(ADB) else ""
+    devices_out = run_adb_global_text(["devices"]) if Path(ADB).is_file() or which(ADB) else ""
     ready = [s for s, st in parse_adb_devices(devices_out) if st == "device"]
     if not ready:
         print("❌ 没有已连接授权的设备，请检查 USB 调试")
@@ -506,6 +534,7 @@ def main() -> None:
     started = time.time()
     last_cd: Optional[int] = None
     last_cd_at = 0.0
+    cd_stable_frames = 0  # 倒计时数值连续不变的帧数，避免单帧卡顿误判冻结
 
     while True:
         try:
@@ -531,7 +560,13 @@ def main() -> None:
             if cd != last_cd:
                 last_cd = cd
                 last_cd_at = now
-            frozen = cd is not None and cd >= 1 and (now - last_cd_at) >= FROZEN_CD_SECONDS
+                cd_stable_frames = 0
+            else:
+                cd_stable_frames += 1
+            # 冻结需同时满足：数值持续超过阈值、且连续多帧不变，排除单帧 ADB/解码卡顿
+            frozen = (cd is not None and cd >= 1
+                      and (now - last_cd_at) >= FROZEN_CD_SECONDS
+                      and cd_stable_frames >= 2)
             paused = has_continue_watch(boxes, screen.shape[1], sh)
 
             if should_sleep_countdown(in_ad, cd, paused, frozen):

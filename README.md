@@ -59,8 +59,10 @@ A/
 ├── live_screen.py        # 实时影像（scrcpy / screencap）
 ├── requirements.txt      # Python 依赖
 ├── build_exe.bat         # 可选：打包单文件 exe
+├── qishui-auto.spec      # PyInstaller 配置（图标 / 内置资源）
 ├── README.md             # 本说明
 ├── docs/                 # 分步图文文档
+├── assets/               # 应用图标（ico + 源图 + 生成脚本）
 ├── scrcpy/               # scrcpy 5.0.1（含 adb、DLL、scrcpy-server）
 ├── LICENSE
 └── logs/                 # 运行后自动生成
@@ -129,7 +131,7 @@ python qishui_ad_bot.py
 第三天签到      → 第 3 日
 ```
 
-- 支持阿拉伯数字和中文数字（一 ~ 十、十一 ~ 五十九）
+- 支持阿拉伯数字和中文数字（一 ~ 九、十、十一 ~ 二十九，含「两」）
 - 只在数值变化时更新界面并写一条日志，不会刷屏
 - 识别结果显示在「奖励进度」卡片里，大号数字方便一眼确认
 - 广告页没有出现「第 N 日」字样时，显示「未识别」
@@ -144,6 +146,8 @@ python qishui_ad_bot.py
 - `logs/ocr.log`：识别历史（时间、文本、置信度、坐标、命中）
 
 两个文件都是**追加写入**，程序启动时会回读最近一部分，所以重启不会丢。点「清空日志」会同时清空界面和两个文件。
+
+若程序启动期发生未捕获异常，堆栈会追加写入 `logs/crash.log`，便于在无控制台的打包版本里排查问题。
 
 ---
 
@@ -177,17 +181,42 @@ python qishui_ad_gui.py
 ```powershell
 python -m pip install pyinstaller
 python -m PyInstaller --noconfirm --clean --onefile --windowed --name qishui-auto `
-  --collect-all rapidocr_onnxruntime --collect-all onnxruntime --collect-all cv2 `
+  --icon "assets\qishui-auto.ico" `
   --add-data "scrcpy;scrcpy" `
+  --add-data "assets\icon_src.png;assets" `
+  --collect-all rapidocr_onnxruntime --collect-all onnxruntime --collect-all cv2 `
   --hidden-import numpy --hidden-import PIL --hidden-import PIL.ImageTk `
   --hidden-import tkinter --hidden-import live_screen `
   --hidden-import win32file --hidden-import win32pipe --hidden-import av `
   qishui_ad_gui.py
 ```
 
-产物：`dist\qishui-auto.exe`。`--add-data "scrcpy;scrcpy"` 会把 scrcpy 和 adb 一起嵌进 exe，目标电脑不需要安装 Python、adb 或 scrcpy，只需要 Windows 和手机 USB 驱动。
+产物：`dist\qishui-auto.exe`。`--add-data "scrcpy;scrcpy"` 会把 scrcpy 和 adb 一起嵌进 exe，目标电脑不需要安装 Python、adb 或 scrcpy，只需要 Windows 和手机 USB 驱动。`--icon` 指定 `assets\qishui-auto.ico` 作为 exe 文件图标，`icon_src.png` 同时内嵌供窗口标题栏/品牌位使用。
 
 首次启动会解压到 `%TEMP%\_MEIxxxx`，比源码启动慢几秒；体积约 150MB 属正常。
+
+### 退出清理
+
+关闭窗口（GUI）或 Ctrl+C（命令行版）退出时，程序会自动：
+
+- 停止实时影像流，结束残留的 `scrcpy.exe` 进程
+- 执行 `adb kill-server` 关闭常驻 adb 进程
+
+不会在系统后台留下驻留的 adb / scrcpy 进程。
+
+### 应用图标
+
+图标资源位于 `assets/`：
+
+- `qishui-auto.ico`：多尺寸 Windows 图标（16 ~ 256），打包后作为 exe 文件图标
+- `icon_src.png`：图标源图，程序窗口内加载使用
+- `make_icon.py`：从源图重新生成 ICO 的脚本，修改源图后重跑即可
+
+如需更换图标，替换 `icon_src.png` 后执行：
+
+```powershell
+python assets\make_icon.py
+```
 
 ---
 
@@ -204,7 +233,7 @@ python -m PyInstaller --noconfirm --clean --onefile --windowed --name qishui-aut
 | `CLICK_COOLDOWN` | 点击后的冷却时间 |
 | `MISS_BACK_THRESHOLD` | 连续未命中多少次后按返回 |
 | `MAX_COUNTDOWN_WAIT` | 单次按倒计时最长等待时间 |
-| `FROZEN_CD_SECONDS` | 倒计时多久不变判定为冻结 |
+| `FROZEN_CD_SECONDS` | 倒计时多久不变判定为冻结（另需连续两帧数值不变，排除单帧卡顿） |
 
 奖励天数解析函数：`parse_reward_day()`（在 `qishui_ad_gui.py` 中）。
 

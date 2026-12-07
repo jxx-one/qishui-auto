@@ -252,12 +252,40 @@ class LiveScreen:
             cmd.append("--no-power-on")
         if self.serial:
             cmd[1:1] = ["-s", self.serial]
-        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, **_popen_flags())
+        # 工作目录设为 scrcpy.exe 所在目录，保证同目录 DLL（SDL3/avcodec/avformat 等）可加载
+        scrcpy_cwd = str(self.scrcpy_path.parent)
+        proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE,
+                                cwd=scrcpy_cwd, **_popen_flags())
         frames = 0
         started = time.time()
         box = None
+        # 阻塞式 ConnectNamedPipe 会一直等客户端；用看门狗线程在超时/停止时关闭管道句柄，解除阻塞
+        watchdog = {"stop": False}
+
+        def _watch():
+            deadline = time.time() + 8.0
+            while not watchdog["stop"]:
+                if self._stop.is_set() or time.time() > deadline:
+                    try:
+                        win32file.CloseHandle(pipe)
+                    except Exception:
+                        pass
+                    return
+                time.sleep(0.1)
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
         try:
-            win32pipe.ConnectNamedPipe(pipe, None)
+            connected = True
+            try:
+                win32pipe.ConnectNamedPipe(pipe, None)
+            except Exception:
+                connected = False
+            watchdog["stop"] = True
+            watcher.join(timeout=0.5)
+            if not connected or self._stop.is_set():
+                self._log("scrcpy 管道未连接，回退截图模式")
+                return 0
             self._log("scrcpy 管道已连接")
             import av
 
@@ -333,12 +361,14 @@ class LiveScreen:
             w, h, fmt = struct.unpack_from("<III", data, 0)
             if not (0 < w < 8000 and 0 < h < 8000):
                 return None
+            # 常见像素格式：RGBA/RGBX=4 通道，RGB=3 通道
             for offset in (12, 16):
-                need = offset + w * h * 4
-                if len(data) >= need:
-                    pix = np.frombuffer(data, np.uint8, count=w * h * 4, offset=offset)
-                    rgba = np.reshape(pix, (h, w, 4))
-                    return cv2.cvtColor(rgba, cv2.COLOR_RGBA2BGR)
+                for channels, conv in ((4, cv2.COLOR_RGBA2BGR), (3, cv2.COLOR_RGB2BGR)):
+                    need = offset + w * h * channels
+                    if len(data) >= need:
+                        pix = np.frombuffer(data, np.uint8, count=w * h * channels, offset=offset)
+                        img = np.reshape(pix, (h, w, channels))
+                        return cv2.cvtColor(img, conv)
         except Exception:
             return None
         return None
